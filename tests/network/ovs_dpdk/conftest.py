@@ -21,6 +21,7 @@ from tests.network.ovs_dpdk.libovsdpdk import (
     OVS_DPDK_INTERFACE_NAME,
     OVS_DPDK_SECOND_INTERFACE_NAME,
     OvsDpdkIface,
+    allocate_guest_hugepages,
     ovs_dpdk_hco_cnv_integration_patch,
     ovs_dpdk_resource_claim_template_spec,
     ovs_dpdk_vlan_resource_claim_template_spec,
@@ -233,6 +234,74 @@ def ovs_dpdk_under_test_vm_after_restart(
     under_test_vm.wait_for_agent_connected()
     wait_for_ovs_dpdk_ifaces_status(vms=(under_test_vm,))
     return under_test_vm
+
+
+@pytest.fixture(scope="module")
+def testpmd_under_test_vm(
+    unprivileged_client: DynamicClient,
+    ovs_dpdk_resource_claim_template: ResourceClaimTemplate,
+    ovs_dpdk_namespace: Namespace,
+) -> Generator[BaseVirtualMachine]:
+    with ovs_dpdk_vm(
+        namespace=ovs_dpdk_namespace.name,
+        name="under-test-vm-ovs-dpdk-testpmd",
+        client=unprivileged_client,
+        ifaces=[
+            OvsDpdkIface(
+                spec_name=OVS_DPDK_INTERFACE_NAME,
+                guest_interface_name=GUEST_OVS_DPDK_IFACE_NAME,
+                claim_name=UNDER_TEST_VM_RESOURCE_CLAIM_NAME,
+                claim_template_name=ovs_dpdk_resource_claim_template.name,
+                net_seed=OVS_DPDK_NET_SEED,
+                host_address=UNDER_TEST_VM_HOST_ADDRESS,
+            ),
+        ],
+    ) as vm:
+        yield vm
+
+
+@pytest.fixture(scope="module")
+def running_testpmd_under_test_vm(
+    testpmd_under_test_vm: BaseVirtualMachine,
+) -> BaseVirtualMachine:
+    run_vms(vms=(testpmd_under_test_vm,))
+    wait_for_ovs_dpdk_ifaces_status(vms=(testpmd_under_test_vm,))
+    allocate_guest_hugepages(vm=testpmd_under_test_vm)
+    return testpmd_under_test_vm
+
+
+@pytest.fixture(scope="module")
+def testpmd_ref_vm(
+    unprivileged_client: DynamicClient,
+    ovs_dpdk_resource_claim_template: ResourceClaimTemplate,
+    ovs_dpdk_namespace: Namespace,
+) -> Generator[BaseVirtualMachine]:
+    with ovs_dpdk_vm(
+        namespace=ovs_dpdk_namespace.name,
+        name="ref-vm-ovs-dpdk-testpmd",
+        client=unprivileged_client,
+        ifaces=[
+            OvsDpdkIface(
+                spec_name=OVS_DPDK_INTERFACE_NAME,
+                guest_interface_name=GUEST_OVS_DPDK_IFACE_NAME,
+                claim_name=REF_VM_RESOURCE_CLAIM_NAME,
+                claim_template_name=ovs_dpdk_resource_claim_template.name,
+                net_seed=OVS_DPDK_NET_SEED,
+                host_address=REF_VM_HOST_ADDRESS,
+            ),
+        ],
+    ) as vm:
+        yield vm
+
+
+@pytest.fixture(scope="module")
+def running_testpmd_ref_vm(
+    testpmd_ref_vm: BaseVirtualMachine,
+) -> BaseVirtualMachine:
+    run_vms(vms=(testpmd_ref_vm,))
+    wait_for_ovs_dpdk_ifaces_status(vms=(testpmd_ref_vm,))
+    allocate_guest_hugepages(vm=testpmd_ref_vm)
+    return testpmd_ref_vm
 
 
 @pytest.fixture(scope="module")

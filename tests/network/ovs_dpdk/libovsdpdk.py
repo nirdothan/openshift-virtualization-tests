@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from libs.net.ip import random_cidr_addresses_by_family
 from libs.net.vmspec import wait_for_ifaces_status
 from libs.vm.factory import base_vmspec, fedora_vm
 from libs.vm.spec import (
+    CPU,
     Devices,
     Hugepages,
     Interface,
@@ -22,6 +24,7 @@ from libs.vm.spec import (
     ResourceClaim,
 )
 from tests.network.libs import cloudinit
+from utilities.constants.timeouts import TIMEOUT_1MIN
 from utilities.hco import hco_feature_gates_patch
 
 if TYPE_CHECKING:
@@ -44,8 +47,13 @@ OVS_DPDK_VHOSTUSER_SIDECAR_IMAGE: Final[str] = (
 OVS_DPDK_INTERFACE_NAME: Final[str] = "ovs-dpdk-iface"
 OVS_DPDK_SECOND_INTERFACE_NAME: Final[str] = "ovs-dpdk-iface-2"
 OVS_DPDK_VM_GUEST_MEMORY: Final[str] = "1Gi"
+OVS_DPDK_VM_CPU_CORES: Final[int] = 2  # testpmd needs a master lcore plus a worker lcore for forwarding
 OVS_DPDK_VM_HUGEPAGES_PAGE_SIZE: Final[str] = "1Gi"
 _OVS_DPDK_HCO_FEATURE_GATE_NETWORK_DEVICES_WITH_DRA: Final[str] = "NetworkDevicesWithDRA"
+GUEST_DPDK_DEVBIND_CMD: Final[str] = "dpdk-devbind.py"
+GUEST_VFIO_PCI_DRIVER_NAME: Final[str] = "vfio-pci"
+GUEST_TESTPMD_HUGEPAGES_COUNT: Final[int] = 128  # 2Mi pages: 128 x 2Mi = 256Mi for testpmd mbufs
+_GUEST_PCI_ADDRESS_PATTERN: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
 
 @dataclass(frozen=True)
@@ -214,6 +222,7 @@ def ovs_dpdk_vm_spec(ifaces: list[OvsDpdkIface]) -> VMSpec:
     vmi_spec.domain.devices.interfaces = [
         Interface(name=iface.spec_name, binding=NetBinding(name=OVS_DPDK_NETWORK_BINDING_NAME)) for iface in ifaces
     ]
+    vmi_spec.domain.cpu = CPU(cores=OVS_DPDK_VM_CPU_CORES)
     vmi_spec.domain.memory = Memory(
         guest=OVS_DPDK_VM_GUEST_MEMORY, hugepages=Hugepages(pageSize=OVS_DPDK_VM_HUGEPAGES_PAGE_SIZE)
     )
@@ -240,3 +249,93 @@ def wait_for_ovs_dpdk_ifaces_status(
                 OVS_DPDK_INTERFACE_NAME: expected_host_ips,
             },
         )
+
+
+def guest_iface_pci_address(vm: BaseVirtualMachine, iface_name: str) -> str:
+    """Get the PCI address of a guest network interface.
+
+    Args:
+        vm: Running VM whose guest is queried over the console.
+        iface_name: Guest OS interface name (e.g. ``eth0``).
+
+    Returns:
+        PCI address (BDF) of the device backing the interface, e.g. ``0000:01:00.0``.
+
+    Raises:
+        ValueError: If the console output does not contain a PCI address.
+    """
+    command = f"ethtool -i {iface_name} | grep bus-info | awk '{{print $2}}'"
+    output_lines = vm.console(commands=[command], timeout=TIMEOUT_1MIN)[command]
+    for line in output_lines:
+        stripped_line = line.strip()
+        if _GUEST_PCI_ADDRESS_PATTERN.fullmatch(string=stripped_line):
+            return stripped_line
+    raise ValueError(
+        f"No PCI address found for guest interface {iface_name} of {vm.name}; console output: {output_lines}"
+    )
+
+
+def guest_dpdk_devbind_status(vm: BaseVirtualMachine) -> list[str]:
+    """Get the ``dpdk-devbind.py --status`` output from a guest.
+
+    Args:
+        vm: Running VM whose guest is queried over the console.
+
+    Returns:
+        Lines of the dpdk-devbind status output; device lines start with the PCI
+        address and carry ``drv=`` with the currently bound driver name.
+    """
+    command = f"{GUEST_DPDK_DEVBIND_CMD} --status"
+    return vm.console(commands=[command], timeout=TIMEOUT_1MIN)[command]
+
+
+def bind_guest_iface_to_vfio_pci(vm: BaseVirtualMachine, iface_name: str) -> str:
+    """Bind a guest network interface to the userspace (vfio-pci) DPDK driver.
+
+    The guest has no vIOMMU, so vfio must run in unsafe no-IOMMU mode for a DPDK
+    application to be able to claim the virtio device.
+
+    Args:
+        vm: Running VM whose guest interface is bound.
+        iface_name: Guest OS interface name (e.g. ``eth0``).
+
+    Returns:
+        PCI address of the bound device.
+    """
+    iface_pci_address = guest_iface_pci_address(vm=vm, iface_name=iface_name)
+    vm.console(
+        commands=[
+            f"sudo ip link set {iface_name} down",
+            "sudo modprobe vfio enable_unsafe_noiommu_mode=1",
+            "sudo modprobe vfio-pci",
+            f"sudo {GUEST_DPDK_DEVBIND_CMD} --bind={GUEST_VFIO_PCI_DRIVER_NAME} {iface_pci_address}",
+        ],
+        timeout=TIMEOUT_1MIN,
+    )
+    return iface_pci_address
+
+
+def allocate_guest_hugepages(vm: BaseVirtualMachine) -> None:
+    """Allocate guest-internal 2Mi hugepages for a DPDK (testpmd) application.
+
+    The VM spec ``hugepages`` field only backs guest RAM with host hugepages; DPDK
+    applications additionally require hugepages inside the guest for their mbuf
+    memory pools.
+
+    Args:
+        vm: Running VM whose guest allocates the hugepages.
+
+    Raises:
+        ValueError: If the guest did not allocate the requested number of 2Mi hugepages.
+    """
+    allocate_command = f"echo {GUEST_TESTPMD_HUGEPAGES_COUNT} | sudo tee /proc/sys/vm/nr_hugepages"
+    readback_command = "cat /proc/sys/vm/nr_hugepages"
+    console_output = vm.console(commands=[allocate_command, readback_command], timeout=TIMEOUT_1MIN)
+    readback_lines = console_output[readback_command]
+    for line in readback_lines:
+        if line.strip() == str(GUEST_TESTPMD_HUGEPAGES_COUNT):
+            return
+    raise ValueError(
+        f"Guest of {vm.name} failed to allocate {GUEST_TESTPMD_HUGEPAGES_COUNT} 2Mi hugepages "
+        f"for testpmd mbufs; console output: {readback_lines}"
+    )
