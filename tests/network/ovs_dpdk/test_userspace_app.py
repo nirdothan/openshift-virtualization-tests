@@ -17,13 +17,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from timeout_sampler import TimeoutSampler
 
 from tests.network.ovs_dpdk.libovsdpdk import (
     GUEST_OVS_DPDK_IFACE_NAME,
     GUEST_VFIO_PCI_DRIVER_NAME,
     bind_guest_iface_to_vfio_pci,
     guest_dpdk_devbind_status,
+    guest_testpmd_packets,
+    guest_vfio_pci_address,
+    start_guest_testpmd,
 )
+from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_5SEC
 
 if TYPE_CHECKING:
     from libs.vm.vm import BaseVirtualMachine
@@ -46,6 +51,7 @@ class TestTestpmd:
         - testpmd and the DPDK tools (e.g. dpdk-devbind) are installed in the Fedora guest image
     """
 
+    @pytest.mark.dependency(name="test_iface_detached_from_kernel_driver")
     def test_iface_detached_from_kernel_driver(
         self,
         running_testpmd_under_test_vm: BaseVirtualMachine,
@@ -91,19 +97,21 @@ class TestTestpmd:
                 f"kernel network interface: {device_line}"
             )
 
-    @pytest.mark.manual
-    def test_testpmd_forwards_traffic(self):
+    # testpmd needs the interfaces bound by test_iface_detached_from_kernel_driver:
+    # after vfio-pci binding the kernel interfaces no longer exist, so the binding
+    # cannot be repeated in this test.
+    @pytest.mark.dependency(depends=["test_iface_detached_from_kernel_driver"])
+    def test_testpmd_forwards_traffic(
+        self,
+        running_testpmd_under_test_vm: BaseVirtualMachine,
+        running_testpmd_ref_vm: BaseVirtualMachine,
+    ):
         """
         Test that testpmd forwards traffic between the VMs over the OVS-DPDK network
         interfaces, with the reference VM as the traffic generator and the under-test VM
         as the receiver.
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-network/ovs-dpdk-tp-stp.md
-
-        Markers:
-            - dependency: test_iface_detached_from_kernel_driver (that test binds both
-              VMs' interfaces to vfio-pci; testpmd needs the bound interfaces and cannot
-              rebind them, since the kernel interfaces no longer exist after binding)
 
         Preconditions:
             - Running under-test VM with a ResourceClaimTemplate-backed OVS-DPDK network device
@@ -123,5 +131,22 @@ class TestTestpmd:
             - Packets transmitted by testpmd on the reference VM are received by testpmd
               on the under-test VM (non-zero RX packet counters)
         """
-
-    test_testpmd_forwards_traffic.__test__ = False
+        start_guest_testpmd(
+            vm=running_testpmd_ref_vm,
+            forward_mode="txonly",
+            iface_pci_address=guest_vfio_pci_address(vm=running_testpmd_ref_vm),
+        )
+        start_guest_testpmd(
+            vm=running_testpmd_under_test_vm,
+            forward_mode="rxonly",
+            iface_pci_address=guest_vfio_pci_address(vm=running_testpmd_under_test_vm),
+        )
+        for rx_packets in TimeoutSampler(
+            wait_timeout=TIMEOUT_1MIN,
+            sleep=TIMEOUT_5SEC,
+            func=guest_testpmd_packets,
+            vm=running_testpmd_under_test_vm,
+            counter="RX-packets",
+        ):
+            if rx_packets:
+                break
